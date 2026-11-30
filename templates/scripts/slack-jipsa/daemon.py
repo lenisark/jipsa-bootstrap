@@ -27,6 +27,7 @@ import sys
 import json
 import time
 import uuid
+import shutil
 import subprocess
 import threading
 from pathlib import Path
@@ -134,6 +135,10 @@ def load_env() -> dict[str, str]:
 
 
 ENV = load_env()
+# 요약·분류·캡처 판독은 Claude API 직접 호출(llm.py). 자유 질문 답변만 claude CLI(있을 때).
+import llm  # noqa: E402
+if ENV.get('ANTHROPIC_API_KEY'):
+    llm.init(ENV['ANTHROPIC_API_KEY'])
 BOT_TOKEN = ENV['SLACK_BOT_TOKEN']
 APP_TOKEN = ENV['SLACK_APP_TOKEN']
 CHANNEL = ENV['SLACK_CHANNEL']
@@ -306,6 +311,7 @@ def _run_claude(prompt: str, session_id: str, is_new: bool, timeout: int,
                 gate: dict | None = None, gate_channel: str = '',
                 gate_thread: str = '', output_dir: str = '') -> subprocess.CompletedProcess:
     env = os.environ.copy()
+    env.pop('ANTHROPIC_API_KEY', None)          # systemd EnvironmentFile 로 들어와도 CLI 는 구독 로그인 사용
     if not gate:
         env['CLAUDE_SKIP_HOOKS'] = '1'          # 기존 동작: 훅 전부 끔
     else:
@@ -496,11 +502,17 @@ def _collect_channel_text(channel: str, limit: int = 300, since_days: int | None
     return '\n'.join(lines)[-cap:]
 
 
-def run_scheduled_action(channel: str, prompt: str) -> str | None:
-    """알리미 2.0 실행기 — 스케줄된 작업을 새 세션으로 실행하고 결과 반환.
+def _persona(cfg: dict) -> str:
+    """채널 cwd 의 CLAUDE.md(페르소나·mrkdwn 규칙) → API 호출의 system 프롬프트."""
+    try:
+        return (Path(cfg.get('cwd') or '') / 'CLAUDE.md').read_text(encoding='utf-8')
+    except Exception:
+        return ''
 
-    - 새 세션(대화 오염 방지) · 게이트 없음(스케줄은 알림 생성 시 사전승인된 것).
-    - 채널의 disallowed_tools 유지 → 부서 채널은 읽기전용(요약 등), 개인은 풀권한.
+
+def run_scheduled_action(channel: str, prompt: str) -> str | None:
+    """알리미 2.0 실행기 — 스케줄된 작업을 API 1회 호출(도구 없음)로 실행하고 결과 반환.
+
     - '대화 요약' 의도면 채널 히스토리를 가져와 프롬프트에 주입(claude는 슬랙 접근 불가).
     """
     cfg = CHANNELS.get(channel, {})
@@ -522,17 +534,10 @@ def run_scheduled_action(channel: str, prompt: str) -> str | None:
                          "(참고: 이 채널의 최근 대화 기록을 가져오지 못했습니다 — "
                          "히스토리 읽기 권한이 없을 수 있어요. 그 사실만 간단히 보고하세요.)")
     try:
-        r = _run_claude(effective, str(uuid.uuid4()), True, 600,
-                        cfg.get('model', 'opus'), cfg.get('cwd'),
-                        cfg.get('add_dirs'), cfg.get('disallowed_tools'),
-                        output_dir=cfg.get('output_dir', ''))
+        out = llm.ask(effective, cfg.get('model', 'sonnet'), _persona(cfg))
     except Exception as e:
         log(f'  scheduled action fail: {e}')
         return None
-    if r.returncode != 0:
-        log(f'  scheduled action rc={r.returncode}: {(r.stderr or "")[-200:]}')
-        return None
-    out = (r.stdout or '').strip()
     if not out:
         return None
     try:
@@ -641,17 +646,14 @@ def run_daily_summary(channel: str, prompt: str = '') -> str | None:
             "사람은 이름 뒤에 '님'만 붙여 부르세요(예: 이재정님이 요청). '팀원'·직급을 붙이거나 짐작하지 마세요.\n\n"
             f"[대화 기록]\n{convo}\n\n[요청]\n{prompt}{todo_rule}")
         try:
-            r = _run_claude(effective, str(uuid.uuid4()), True, 600,
-                            cfg.get('model', 'opus'), cfg.get('cwd'),
-                            cfg.get('add_dirs'), cfg.get('disallowed_tools'),
-                            output_dir=cfg.get('output_dir', ''))
+            out = llm.ask(effective, cfg.get('model', 'sonnet'), _persona(cfg))
         except Exception as e:
             log(f'  daily summary fail: {e}')
             return None
-        if r.returncode != 0 or not (r.stdout or '').strip():
-            log(f'  daily summary rc={r.returncode}: {(r.stderr or "")[-200:]}')
+        if not out:
+            log('  daily summary: 빈 응답')
             return None
-        body, todos = tsk.split_todo_block(r.stdout)
+        body, todos = tsk.split_todo_block(out)
         if want_todo:
             new_items = tsk.add_open_items(channel, todos, f'summary:{period}')
     if want_todo:
@@ -740,19 +742,11 @@ def summarize_channel(channel: str) -> str | None:
         return '요약할 최근 대화가 없어요.'
     prompt = ("다음은 이 슬랙 채널의 최근 대화입니다. 핵심을 한국어 불릿으로 간결히 요약하세요. "
               "주요 논의·결정·할 일 위주로 5줄 이내. 사족 없이 요약만.\n\n" + convo)
-    notools = ['Bash', 'Write', 'Edit', 'NotebookEdit',
-               'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Task']
     try:
-        r = _run_claude(prompt, str(uuid.uuid4()), True, 300,
-                        cfg.get('model', 'opus'), cfg.get('cwd'),
-                        cfg.get('add_dirs'), notools)
+        return llm.ask(prompt, cfg.get('model', 'sonnet'), _persona(cfg)) or None
     except Exception as e:
         log(f'  summary claude fail: {e}')
         return None
-    if r.returncode != 0:
-        log(f'  summary rc={r.returncode}: {(r.stderr or "")[-200:]}')
-        return None
-    return (r.stdout or '').strip() or None
 
 
 # ── 투표/설문 (팀 협업) ────────────────────────────────────────────
@@ -932,19 +926,9 @@ def handle_output_dir_command(channel: str, user: str, text: str) -> bool:
 
 # ── 비품관리 슬랙 명령 (jipsa 2.0 P2) ──────────────────────────────
 def _supply_match_claude(prompt: str, cfg: dict) -> str:
-    """품목 매칭/표파싱용 1회성 claude 호출(새 세션, 도구 없음)."""
-    notools = ['Bash', 'Write', 'Edit', 'NotebookEdit',
-               'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Task']
+    """품목 매칭/표파싱용 1회성 API 호출(도구 없음). 실패는 '' (호출부가 규칙 결과로 진행)."""
     try:
-        r = _run_claude(prompt, str(uuid.uuid4()), True, 220, 'sonnet',
-                        cfg.get('cwd'), [], notools)
-        if r.returncode != 0:
-            log(f'  supply claude rc={r.returncode}: {(r.stderr or "")[-200:]}')
-            return ''
-        return r.stdout or ''
-    except subprocess.TimeoutExpired:
-        log('  supply claude TIMEOUT')
-        return ''
+        return llm.ask(prompt, 'sonnet', effort='low')
     except Exception as e:
         log(f'  supply claude exc: {e}')
         return ''
@@ -1080,7 +1064,6 @@ def handle_file_share(event: dict) -> None:
     dept = ' '.join(toks)
     thread = event.get('ts')
     web.chat_postMessage(channel=channel, thread_ts=thread, text=f'🔎 캡처 {len(images[:10])}장 읽는 중…')
-    import shutil
     import purchase as pur
     work = INBOUND_TMP / uuid.uuid4().hex
     work.mkdir(parents=True, exist_ok=True)
@@ -1094,11 +1077,7 @@ def handle_file_share(event: dict) -> None:
             web.chat_postMessage(channel=channel, thread_ts=thread,
                                  text='이미지를 받지 못했어요. 봇의 `files:read` 권한을 확인해 주세요.')
             return
-        allow_read_only = ['Bash', 'Write', 'Edit', 'NotebookEdit', 'Grep', 'Glob',
-                           'WebFetch', 'WebSearch', 'Task']
-        r = _run_claude(pur.CAPTURE_PROMPT + '\n'.join(str(x) for x in paths),
-                        str(uuid.uuid4()), True, 300, 'sonnet', str(work), [str(work)], allow_read_only)
-        rows = pur.parse_capture_json(r.stdout if r.returncode == 0 else '', dept)
+        rows = pur.parse_capture_json(llm.ask(pur.CAPTURE_PROMPT, 'sonnet', images=paths), dept)
         for row in rows:
             row['날짜'] = row['날짜'] or day
     except Exception as e:
@@ -1380,8 +1359,8 @@ def handle_help(channel: str) -> None:
         "*✅ 완료체크*  알림 메시지에 ✅ 또는 :승인: 누르기\n"
         f"*🗳️ 투표*  `{p}투표 점심: 김밥 / 국밥` → `{p}투표 집계`\n"
         "*📌 위키수집*  메시지에 📌 누르면 위키에 저장\n"
-        f"*📝 요약*  `{p}오늘 대화 요약해줘`\n"
-        f"*📚 FAQ*  `{p}연차 어떻게 신청해?`"
+        f"*📝 요약*  `{p}오늘 대화 요약해줘`"
+        + (f"\n*📚 FAQ*  `{p}연차 어떻게 신청해?`" if shutil.which('claude') else '')
     )
     if _tasks_enabled(channel):
         text += (
@@ -1697,6 +1676,12 @@ def handle_message(event: dict) -> None:
             log(f'  poll err: {e}')
         return
 
+    # 자유 질문 답변은 claude CLI(세션·도구)가 있어야 함. 서버(API 전용)에선 사용법 안내로.
+    if not shutil.which('claude'):
+        log(f'msg (CLI 없음 → 사용법 안내): {text[:80]}')
+        handle_help(channel)
+        return
+
     log(f'msg: {text[:80]}')
 
     # ⏳ reaction
@@ -1972,8 +1957,6 @@ def _handle_pin(channel: str, ts: str, user: str) -> None:
         return
     if not msg_text:
         return
-    notools = ['Bash', 'Write', 'Edit', 'NotebookEdit',
-               'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Task']
     prompt = ("다음 슬랙 메시지를 부서 위키 항목으로 정리하세요.\n"
               "출력 형식: 첫 줄 '### ' + 짧은 제목, 그 아래 핵심을 1~3개 불릿(`• `)으로.\n"
               "규칙: 코드블록(```)으로 감싸지 말 것. '###'부터 바로 시작. 인사·이모지·다른 설명 금지. "
@@ -1981,10 +1964,9 @@ def _handle_pin(channel: str, ts: str, user: str) -> None:
               f"메시지(작성자 {author}):\n{msg_text}")
     entry = msg_text                                   # 정리 실패 시 원문 fallback
     try:
-        rr = _run_claude(prompt, str(uuid.uuid4()), True, 180,
-                         cfg.get('model', 'opus'), cwd, cfg.get('add_dirs'), notools)
-        if rr.returncode == 0 and (rr.stdout or '').strip():
-            entry = _clean_wiki_entry(rr.stdout.strip())
+        out = llm.ask(prompt, cfg.get('model', 'sonnet'), effort='low')
+        if out:
+            entry = _clean_wiki_entry(out)
     except Exception as e:
         log(f'  pin organize fail: {e}')
     docs_dir = Path(cwd) / 'docs'
@@ -2057,20 +2039,10 @@ def _supply_poll_loop() -> None:
             except Exception as e:
                 log(f'  supply post fail: {e}')
 
-    def run_claude_for_match(prompt: str) -> str:
-        notools = ['Bash', 'Write', 'Edit', 'NotebookEdit',
-                   'Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'Task']
-        try:
-            r = _run_claude(prompt, str(uuid.uuid4()), True, 120, 'sonnet',
-                            cfg.get('cwd'), [], notools)
-            return r.stdout or '' if r.returncode == 0 else ''
-        except Exception:
-            return ''
-
     log(f'비품관리 폴링 시작 (every {cfg.get("poll_min",5)}분, dry_run={dry})')
     while True:
         try:
-            sply.sync_once(web, cfg, run_claude_for_match, post, dry_run=dry)
+            sply.sync_once(web, cfg, lambda p: _supply_match_claude(p, cfg), post, dry_run=dry)
         except Exception as e:
             log(f'  supply sync err: {e}')
         time.sleep(max(60, int(cfg.get('poll_min', 5)) * 60))
@@ -2174,46 +2146,6 @@ def _purchase_monthly_loop(web) -> None:
         time.sleep(1800)     # 30분마다 조건 점검
 
 
-AUTH_CHECK_AT = (8, 30)          # 매 영업일 이 시각 이후 1회(정오 전까지) 로그인 확인
-
-
-def claude_ping() -> tuple[bool, str]:
-    """아주 짧은 claude 호출로 로그인 상태 확인. (정상 여부, 실패 사유)
-    로그인 만료(rc≠0·stderr 비어 있음)면 _run_claude 가 기존 경고를 개인 채널에 올린다."""
-    notools = ['Bash', 'Write', 'Edit', 'NotebookEdit', 'Read', 'Grep', 'Glob',
-               'WebFetch', 'WebSearch', 'Task']
-    try:
-        r = _run_claude('ok 라고만 답하세요.', str(uuid.uuid4()), True, 90, 'haiku',
-                        None, [], notools)
-    except subprocess.TimeoutExpired:
-        return False, '응답 시간 초과(90초)'
-    except Exception as e:
-        return False, str(e)[:200]
-    if r.returncode == 0 and (r.stdout or '').strip():
-        return True, ''
-    return False, (r.stderr or '').strip()[-200:]
-
-
-def _auth_check_loop() -> None:
-    last = ''
-    while True:
-        try:
-            now = datetime.now(_KST)
-            day = now.date()
-            if (last != day.isoformat() and AUTH_CHECK_AT <= (now.hour, now.minute) and now.hour < 12
-                    and not (rmd and rmd.is_non_working(day))):
-                last = day.isoformat()
-                ok, why = claude_ping()
-                log(f'아침 로그인 확인: {"정상" if ok else "실패 " + (why or "(stderr 없음 → 로그인 만료 의심)")}')
-                if not ok and why:      # 로그인 만료 외 실패(네트워크 등)는 사유와 함께 따로 알림
-                    web.chat_postMessage(channel=CHANNEL, text=(
-                        f'⚠️ 아침 점검: 집사가 Claude 호출에 실패했어요 — {why}\n'
-                        '9시 자동 작업이 실패하면 30분마다 다시 시도합니다.'))
-        except Exception as e:
-            log(f'  auth check err: {e}')
-        time.sleep(60)
-
-
 def main() -> None:
     log(f'=== {BOT_NAME} daemon 시작 (channel={CHANNEL[:6]}.., bot={BOT}) ===')
     sock.socket_mode_request_listeners.append(on_event)
@@ -2229,8 +2161,6 @@ def main() -> None:
         log('reminders 모듈 로드 실패 — 알리미 비활성')
     # 승인 게이트 만료 sweeper (jipsa 2.0)
     threading.Thread(target=_gate_sweeper, daemon=True).start()
-    # 매 영업일 아침 Claude 로그인 확인 (9시 자동 작업 전에 만료를 알림)
-    threading.Thread(target=_auth_check_loop, daemon=True).start()
     # 비품관리: 구매기록 모드면 재고 폴링/차감 비활성, 아니면 기존 폴링 시작
     _pcfg = _load_purchase_cfg()
     if _pcfg and _pcfg.get('mode') == 'purchase':

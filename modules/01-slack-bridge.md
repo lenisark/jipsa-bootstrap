@@ -102,6 +102,7 @@ USER_SLACK_ID=U0...             # Step 7에서 받음 (본인)
 BOT_USER_ID=                    # Step 11에서 자동 채움
 USER_NAME=                      # 사용자에게 본인 호칭 묻기 (예: 철수, 영희)
 SLACK_BOT_NAME=                 # 봇 이름 묻기 (예: 내 비서, 집사)
+ANTHROPIC_API_KEY=              # Claude Console API 키 — 요약·품목 분류·캡처 판독(llm.py). 사용자가 직접 붙여넣게 하고 채팅으로 받지 말 것
 SLACK_SESSION_WEBHOOK=          # 선택, Incoming Webhook URL 있으면
 NOTION_API_TOKEN=               # 모듈 4 진행 시 채움
 NOTION_SESSION_DB=              # 모듈 4 진행 시 채움
