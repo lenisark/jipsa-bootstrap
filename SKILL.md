@@ -112,9 +112,10 @@ Windows/Linux 자동시작 등록은 위 .tmpl + 아래 "OS별 분기 로직" �
 ## 의존성 설치 (필수)
 
 ```
-pip install slack_sdk holidays openpyxl
+pip install slack_sdk holidays openpyxl anthropic
 ```
 - `slack_sdk` — 슬랙 Socket Mode (전 모듈)
+- `anthropic` — 요약·품목 분류·캡처 판독용 Claude API 직접 호출(`llm.py`, env `ANTHROPIC_API_KEY`). 자유 질문 답변만 `claude` CLI를 쓰고, CLI가 없으면(서버) 사용법 안내로 대신한다.
 - `holidays` — 알리미 한국 공휴일/영업일 이동 (모듈 7). 없으면 알리미만 비활성, 채팅은 동작.
 - `openpyxl` — 비품관리 재고·이력 xlsx 읽기/쓰기 (모듈 11). 없으면 비품관리만 비활성.
 
