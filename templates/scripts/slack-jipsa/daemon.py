@@ -502,6 +502,24 @@ def _collect_channel_text(channel: str, limit: int = 300, since_days: int | None
     return '\n'.join(lines)[-cap:]
 
 
+_api_alert_at: dict[str, float] = {}
+
+
+def _alert_api_error(why: str) -> None:
+    """사람이 손봐야 하는 Claude API 실패(키·크레딧·한도) → 작업 채널에 사용자 호출.
+    같은 이유는 6시간에 한 번만."""
+    if time.time() - _api_alert_at.get(why, 0) < 6 * 3600:
+        return
+    _api_alert_at[why] = time.time()
+    ch = next((c for c, v in CHANNELS.items() if v.get('tasks_enabled')), CHANNEL)
+    who = f'<@{MIRI}> ' if MIRI else ''
+    log(f'API 실패 알림: {why}')
+    try:
+        web.chat_postMessage(channel=ch, text=f'⚠️ {who}집사가 Claude API 를 못 쓰고 있어요 — {why}')
+    except Exception as e:
+        log(f'  api alert post fail: {e}')
+
+
 def _persona(cfg: dict) -> str:
     """채널 cwd 의 CLAUDE.md(페르소나·mrkdwn 규칙) → API 호출의 system 프롬프트."""
     try:
@@ -516,10 +534,15 @@ def run_scheduled_action(channel: str, prompt: str) -> str | None:
     - '대화 요약' 의도면 채널 히스토리를 가져와 프롬프트에 주입(claude는 슬랙 접근 불가).
     """
     cfg = CHANNELS.get(channel, {})
+    if _WEEKLY_MEETING.search(prompt):
+        return post_weekly_meeting(channel)
     if _OPEN_TASKS.search(prompt):
         return post_open_tasks(channel)
     if _CONV_SUMMARY.search(prompt) and not _WEEK_SUMMARY.search(prompt):
-        return run_daily_summary(channel, prompt)
+        out = run_daily_summary(channel, prompt)
+        if out == '' and _tasks_enabled(channel):
+            _post_due_soon(channel)
+        return out
     effective = prompt
     if _CONV_SUMMARY.search(prompt):
         days = 7 if _WEEK_SUMMARY.search(prompt) else None
@@ -551,6 +574,7 @@ def run_scheduled_action(channel: str, prompt: str) -> str | None:
 # ── 일일 요약 + 미결 과제 (2026-09 업그레이드) ─────────────────────
 from datetime import datetime, timezone, timedelta, date  # noqa: E402
 _OPEN_TASKS = re.compile(r'미결\s*과제')
+_WEEKLY_MEETING = re.compile(r'주간\s*회의')
 SUMMARY_CURSOR_FILE = Path.home() / '.claude/scripts/slack-jipsa/summary_cursor.json'
 _KST = timezone(timedelta(hours=9))
 _WD = '월화수목금토일'
@@ -580,23 +604,94 @@ def _save_cursor(channel: str, end) -> None:
         log(f'  cursor save fail: {e}')
 
 
-def _open_tasks_text(channel: str) -> str:
+def _open_rows(channel: str) -> list[dict]:
+    """열린 과제, 기한 빠른 순(기한 없는 건 뒤로)."""
     rows = tsk.list_tasks(channel, states=('대기', '진행', '막힘'))
-    return '\n'.join(f"- {r['title']} (담당: {r['assignee'] or '미정'})" for r in rows) or '(없음)'
+    rows.sort(key=lambda r: json.loads(r.get('meta') or '{}').get('due') or '9999')
+    return rows
 
 
-def _post_task_items(channel: str, thread_ts: str, items: list[dict]) -> None:
-    """과제마다 스레드 답글 1개 — 그 답글에 ✅ 누르면 완료 처리."""
+def _open_tasks_text(channel: str) -> str:
+    out = []
+    for r in _open_rows(channel):
+        due = json.loads(r.get('meta') or '{}').get('due') or ''
+        out.append(f"- [{r['id'][:8]}] {r['title']} (담당: {r['assignee'] or '미정'}"
+                   f"{', 기한 ' + due if due else ''})")
+    return '\n'.join(out) or '(없음)'
+
+
+def _uid_by_name(channel: str) -> dict[str, str]:
+    """채널 멤버 이름(공백 제거) → 슬랙 ID. 담당자 호출용."""
+    try:
+        members = web.conversations_members(channel=channel)['members']
+    except Exception as e:
+        log(f'  members fetch fail: {e}')
+        return {}
+    return {re.sub(r'\s+', '', _resolve_name(u)): u for u in members}
+
+
+def _owner_label(owner: str, ids: dict[str, str]) -> str:
+    """'김영태, 김영진' → '<@U1>, 김영진님' (ids 에 있으면 호출, 없으면 이름+님)."""
+    out = []
+    for n in re.split(r'[,/·]', owner):
+        key = re.sub(r'\s+|님$', '', n)
+        if key:
+            out.append(f'<@{ids[key]}>' if key in ids else f'{key}님')
+    return ', '.join(out)
+
+
+def _post_task_items(channel: str, thread_ts: str, items: list[dict], head: str = '📋',
+                     tail: str = '끝나면 이 메시지에 ✅', mention: bool = False) -> None:
+    """과제마다 스레드 답글 1개 — 그 답글에 ✅ 누르면 완료 처리. mention=True 면 담당자 호출."""
+    ids = _uid_by_name(channel) if mention and items else {}
     for it in items:
         o = (it.get('owner') or '').strip()
-        who = f" · 담당 {o if o.endswith('님') else o + '님'}" if o else ''
+        who = f" · 담당 {_owner_label(o, ids)}" if o else ''
         due = f" · 기한 {it['due']}" if it.get('due') else ''
         try:
             r = web.chat_postMessage(channel=channel, thread_ts=thread_ts,
-                                     text=f"📋 {it['title']}{who}{due}\n_끝나면 이 메시지에 ✅_")
+                                     text=f"{head} {it['title']}{who}{due}\n_{tail}_")
             tsk.add_msg_ts(it['id'], r['ts'])
         except Exception as e:
             log(f'  task item post fail: {e}')
+
+
+def _done_reports(channel: str, start, end) -> list[str]:
+    """기간 안 '데일리 업무 업데이트' 웹훅 글의 진행률 100% 항목(봇 글이라 대화 수집에선 빠짐)."""
+    try:
+        msgs = web.conversations_history(
+            channel=channel, limit=200, oldest=f'{_kst_midnight_ts(start):.6f}',
+            latest=f'{_kst_midnight_ts(end):.6f}').get('messages', [])
+    except Exception as e:
+        log(f'  done report fetch fail: {e}')
+        return []
+    return list(dict.fromkeys(x for m in msgs for x in tsk.done_report_items(m.get('text') or '')))
+
+
+def _post_due_soon(channel: str) -> None:
+    """기한이 오늘~다음 영업일인 열린 과제 → 담당자 호출(답글에 ✅ 로 완료). 없으면 조용히."""
+    today = datetime.now(_KST).date()
+    nxt = today + timedelta(days=1)
+    while rmd and rmd.is_non_working(nxt):
+        nxt += timedelta(days=1)
+    soon = []
+    for r in _open_rows(channel):
+        try:
+            d = date.fromisoformat((json.loads(r.get('meta') or '{}').get('due') or '')[:10])
+        except ValueError:
+            continue
+        if today <= d <= nxt:
+            soon.append({'id': r['id'], 'title': r['title'], 'owner': r['assignee'],
+                         'due': _day_label(d) + (' 오늘' if d == today else '')})
+    if not soon:
+        return
+    try:
+        head = web.chat_postMessage(channel=channel, mrkdwn=True,
+                                    text=f'*⏰ 기한 임박 과제 {len(soon)}건* (오늘~{_day_label(nxt)})')
+    except Exception as e:
+        log(f'  due soon post fail: {e}')
+        return
+    _post_task_items(channel, head['ts'], soon, head='⏰', mention=True)
 
 
 def _scan_expiry_alerts(channel: str) -> list[dict]:
@@ -629,15 +724,21 @@ def run_daily_summary(channel: str, prompt: str = '') -> str | None:
     convo = _collect_channel_text(channel, oldest_ts=_kst_midnight_ts(start),
                                   latest_ts=_kst_midnight_ts(end))
     want_todo = _tasks_enabled(channel)
-    body, new_items = '', []
+    body, new_items, done_rows = '', [], []
     if convo:
+        reports = _done_reports(channel, start, end) if want_todo else []
         todo_rule = (
             "\n\n요약 뒤에 아래 형식의 블록을 반드시 붙이세요(해당 없으면 []). 이 블록은 사람에게 보이지 않습니다.\n"
             f'{tsk.TODO_OPEN}\n[{{"title": "할 일(누가 무엇을)", "owner": "담당자 이름(님·직함 없이)", "due": "YYYY-MM-DD 또는 빈칸"}}]\n{tsk.TODO_CLOSE}\n'
             "owner 는 대화 기록에 나온 사람 이름으로 적고(예: 이재정), '상무님'처럼 직함만 쓰지 마세요. 누군지 모르면 빈칸. "
             "기준: 요청·지시·약속 중 기간 안에 끝났다는 말이 없는 것만. 잡담·단순 공유·이미 끝난 일은 제외. "
             "아래 '이미 등록된 미결 과제'와 같은 일은 넣지 마세요. 최대 5개.\n"
-            f"[이미 등록된 미결 과제]\n{_open_tasks_text(channel)}") if want_todo else ''
+            "그 뒤에, '이미 등록된 미결 과제' 중 이 기간 대화나 [완료 보고]에서 끝났다고 분명히 확인되는 것의 "
+            "대괄호 속 id 를 아래 블록에 적으세요(없거나 애매하면 []). 이 블록도 사람에게 보이지 않습니다.\n"
+            f'{tsk.DONE_OPEN}\n["id"]\n{tsk.DONE_CLOSE}\n'
+            f"[이미 등록된 미결 과제]\n{_open_tasks_text(channel)}\n"
+            "[완료 보고] (업무 관리표의 진행률 100% 항목)\n"
+            + ('\n'.join(f'- {x}' for x in reports) or '(없음)')) if want_todo else ''
         effective = (
             f"다음은 이 슬랙 채널의 {period} 대화 기록입니다(시각은 KST). "
             "이 기록만 근거로 요약하세요. 기록에 없는 내용은 지어내지 마세요.\n"
@@ -653,8 +754,11 @@ def run_daily_summary(channel: str, prompt: str = '') -> str | None:
         if not out:
             log('  daily summary: 빈 응답')
             return None
+        out, done_ids = tsk.split_done_block(out)
         body, todos = tsk.split_todo_block(out)
         if want_todo:
+            opened = {r['id'][:8]: r for r in _open_rows(channel)}
+            done_rows = [opened[i] for i in dict.fromkeys(done_ids) if i in opened]
             new_items = tsk.add_open_items(channel, todos, f'summary:{period}')
     if want_todo:
         new_items += tsk.add_open_items(channel, _scan_expiry_alerts(channel), 'expiry')
@@ -667,32 +771,84 @@ def run_daily_summary(channel: str, prompt: str = '') -> str | None:
         body = to_mrkdwn(body) if body else ''
     except Exception:
         pass
+    tail = []
     if new_items:
-        body = (body + '\n\n' if body else '') + f'📋 새 미결 과제 {len(new_items)}건 — 스레드에서 확인'
+        tail.append(f'📋 새 미결 과제 {len(new_items)}건 — 스레드에서 확인')
+    if done_rows:
+        tail.append(f'🔎 끝난 것 같은 과제 {len(done_rows)}건 — 스레드에서 맞으면 ✅')
+    if tail:
+        body = (body + '\n\n' if body else '') + '\n'.join(tail)
     posted = web.chat_postMessage(channel=channel, mrkdwn=True, text=body)
     _post_task_items(channel, posted['ts'], new_items)
+    _post_task_items(channel, posted['ts'],
+                     [{'id': r['id'], 'title': r['title'], 'owner': r['assignee']} for r in done_rows],
+                     head='🔎 끝난 것 같아요:', tail='맞으면 이 메시지에 ✅ (아니면 그냥 두세요)')
     _save_cursor(channel, end)
     return ''
+
+
+def _open_task_items(rows: list[dict]) -> list[dict]:
+    items = []
+    for r in rows:
+        since = datetime.fromtimestamp(r['created_at'], _KST).strftime('%m/%d')
+        items.append({'id': r['id'], 'title': f"{r['title']}  _(등록 {since})_", 'owner': r['assignee'],
+                      'due': json.loads(r.get('meta') or '{}').get('due', '')})
+    return items
 
 
 def post_open_tasks(channel: str) -> str:
     """주간: 열린 과제 목록(LLM 없이 코드로). 과제별 스레드 답글에 ✅ → 완료."""
     if not _tasks_enabled(channel):
         return '이 채널은 작업 기능이 꺼져 있어요.'
-    rows = tsk.list_tasks(channel, states=('대기', '진행', '막힘'))
+    rows = _open_rows(channel)
     if not rows:
         return '✅ 이번 주 시작 기준 미결 과제가 없어요.'
-    rows.sort(key=lambda r: json.loads(r.get('meta') or '{}').get('due') or '9999')
     head = web.chat_postMessage(
         channel=channel, mrkdwn=True,
         text=f'*📋 미결 과제 {len(rows)}건* — 끝난 건 스레드의 해당 메시지에 ✅ 눌러주세요')
-    items = []
-    for r in rows:
-        meta = json.loads(r.get('meta') or '{}')
-        since = datetime.fromtimestamp(r['created_at'], _KST).strftime('%m/%d')
-        items.append({'id': r['id'], 'title': f"{r['title']}  _(등록 {since})_",
-                      'owner': r['assignee'], 'due': meta.get('due', '')})
-    _post_task_items(channel, head['ts'], items)
+    _post_task_items(channel, head['ts'], _open_task_items(rows))
+    return ''
+
+
+def post_weekly_meeting(channel: str) -> str | None:
+    """주간회의 안건(월): 최근 2주 대화 + 미결 과제 → '이번 주 일정·넘어온 일'(API 1회)을 새 글로 올리고,
+    미결 과제는 그 스레드에 하나씩(✅ 로 완료). 회의 내용도 같은 스레드에 모이게 안내."""
+    cfg = CHANNELS.get(channel, {})
+    today = datetime.now(_KST).date()
+    mon = today - timedelta(days=today.weekday())
+    rows = _open_rows(channel) if _tasks_enabled(channel) else []
+    convo = _collect_channel_text(channel, since_days=14)
+    done = _done_reports(channel, today - timedelta(days=7), today + timedelta(days=1))
+    prompt = (
+        f"이번 주는 {_day_label(mon)}~{_day_label(mon + timedelta(days=6))} 입니다. "
+        "인사총무팀 주간회의 전에 볼 안건을 아래 기록만 근거로 짧게 정리하세요. 기록에 없는 내용은 지어내지 마세요.\n"
+        f"첫 줄은 `*📅 {_day_label(today)} 주간회의 안건*` 으로 쓰고, 이어서 두 묶음만:\n"
+        "1. *이번 주 일정* — 이번 주에 날짜가 잡힌 행사·마감·공사·방문·지급 등. 날짜순으로 "
+        "`• 12/11(금) 22:00 — 내용 (담당)`. 없으면 '없음'.\n"
+        "2. *지난주에서 넘어온 일* — 지난 회의·대화에서 정했거나 요청됐는데 끝났다는 말이 없는 일, 회신을 기다리는 일. "
+        "아래 미결 과제와 겹치면 하나로 묶고 최대 8줄. 없으면 '없음'.\n"
+        "사람은 이름 뒤에 '님'만 붙이세요. 인사말·맺음말·과제 id 는 쓰지 마세요.\n\n"
+        f"[최근 2주 대화]\n{convo or '(없음)'}\n\n"
+        f"[미결 과제]\n{_open_tasks_text(channel) if rows else '(없음)'}\n\n"
+        "[완료 보고] (업무 관리표 진행률 100% — 이미 끝난 일이니 '넘어온 일'에서 빼세요)\n"
+        + ('\n'.join(f'- {x}' for x in done) or '(없음)'))
+    try:
+        body = llm.ask(prompt, cfg.get('model', 'sonnet'), _persona(cfg))
+    except Exception as e:
+        log(f'  weekly meeting fail: {e}')
+        return None
+    if not body:
+        return None
+    try:
+        from lib.slack_mrkdwn import to_mrkdwn
+        body = to_mrkdwn(body)
+    except Exception:
+        pass
+    if rows:
+        body += f'\n\n📋 미결 과제 {len(rows)}건 — 끝난 건 스레드의 해당 메시지에 ✅'
+    body += '\n_회의 내용은 이 스레드에 남겨 주세요. 다음 주 안건에 반영돼요._'
+    head = web.chat_postMessage(channel=channel, mrkdwn=True, text=body)
+    _post_task_items(channel, head['ts'], _open_task_items(rows))
     return ''
 
 
@@ -2148,6 +2304,7 @@ def _purchase_monthly_loop(web) -> None:
 
 def main() -> None:
     log(f'=== {BOT_NAME} daemon 시작 (channel={CHANNEL[:6]}.., bot={BOT}) ===')
+    llm.on_error = _alert_api_error
     sock.socket_mode_request_listeners.append(on_event)
     sock.connect()
     log('Socket Mode 연결됨. 메시지 대기 중...')

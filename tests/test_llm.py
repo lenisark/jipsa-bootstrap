@@ -43,6 +43,32 @@ class LlmTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.m.ask('x')
 
+    def test_api_error_alerts_only_when_human_must_act(self):
+        import anthropic, httpx2 as httpx   # SDK 2.x 의 HTTP 클라이언트
+        req = httpx.Request('POST', 'https://api.anthropic.com/v1/messages')
+
+        def err(cls, status, msg):
+            return cls(msg, response=httpx.Response(status, request=req), body=None)
+        cases = [
+            (err(anthropic.AuthenticationError, 401, 'invalid x-api-key'), 'API 키'),
+            (err(anthropic.BadRequestError, 400, 'Your credit balance is too low to access the API'), '크레딧'),
+            (err(anthropic.BadRequestError, 400, 'You have reached your specified API usage limits'), '한도'),
+            (err(anthropic.InternalServerError, 529, 'Overloaded'), None),
+            (err(anthropic.RateLimitError, 429, 'rate limit'), None),
+        ]
+        seen = []
+        self.m.on_error = seen.append
+        for e, want in cases:
+            def boom(**kw):
+                raise e
+            self.fake.create = boom
+            with self.assertRaises(type(e)):
+                self.m.ask('x')
+            if want:
+                self.assertIn(want, seen.pop())
+            else:
+                self.assertEqual(seen, [])    # 일시 장애는 알리지 않음
+
     def test_no_key(self):
         self.m._client = None
         with self.assertRaises(RuntimeError):

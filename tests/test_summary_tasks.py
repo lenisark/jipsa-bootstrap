@@ -49,6 +49,25 @@ class TodoBlockTest(unittest.TestCase):
         self.assertEqual(self.t.split_todo_block('요약\n<<<TODO\n깨짐\nTODO>>>'), ('요약', []))
         self.assertEqual(self.t.split_todo_block('요약\n<<<TODO\n```json\n[]\n```\nTODO>>>'), ('요약', []))
 
+    def test_done_block_with_todo_block(self):  # 요약 출력 = 본문 + TODO + DONE (DONE 먼저 떼고 TODO)
+        out = ('*요약*\n<<<TODO\n[{"title":"도면 공유","owner":"","due":""}]\nTODO>>>\n'
+               '<<<DONE\n["9faa69e7-xx", 3, "0c4e93f3"]\nDONE>>>')
+        rest, ids = self.t.split_done_block(out)
+        self.assertEqual(ids, ['9faa69e7', '0c4e93f3'])
+        body, items = self.t.split_todo_block(rest)
+        self.assertEqual((body, len(items)), ('*요약*', 1))
+        self.assertEqual(self.t.split_done_block('요약만'), ('요약만', []))
+        self.assertEqual(self.t.split_done_block('요약\n<<<DONE\n깨짐\nDONE>>>'), ('요약', []))
+
+    def test_done_report_items(self):  # 18:20 '데일리 업무 업데이트' 웹훅 원문(실제 모양)
+        text = ('*[:bell: 인사총무팀 데일리 업무 업데이트]*\n\n*:bust_in_silhouette: 김영진*\n'
+                '&gt; *:arrows_counterclockwise: 진행 중*\n&gt;   • [DSA] 캡스 설치 (진행률: 60%)\n'
+                '&gt; *:white_check_mark: 완료*\n&gt;   • [DSA] 매입부 수납장 파손 변상금 관련 (진행률: 100%)\n'
+                '&gt;   • [DSA] 11월 식대 계산 (진행률: 100%)')
+        self.assertEqual(self.t.done_report_items(text),
+                         ['[DSA] 매입부 수납장 파손 변상금 관련', '[DSA] 11월 식대 계산'])
+        self.assertEqual(self.t.done_report_items('• 아무 글 (진행률: 100%)'), [])
+
     def test_expiry_title(self):
         self.assertEqual(
             self.t.expiry_title('[계약 만료 임박] A · 기타 · *화재보험* (KB) 종료 2026-09-22 경과 <https://x|계약서>'),

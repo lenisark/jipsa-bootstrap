@@ -64,11 +64,12 @@ def _run_action(web, r: dict) -> None:
     out = _execute(ch, r.get('action') or '', r.get('id'))
     try:
         if out is None:
-            # 실패(대개 Claude 로그인 만료) → 30분마다 다시 시도. 알림은 처음 한 번만.
+            # 실패(일시 장애·키·크레딧) → 30분마다 다시 시도. 알림은 처음 한 번만.
+            # 사람이 손봐야 하는 원인이면 데몬이 따로 사용자를 호출한다(llm.on_error).
             if schedule_retry(r):
                 web.chat_postMessage(channel=ch, mrkdwn=True, text=(
                     f"🤖 자동 작업을 끝내지 못했어요: {label}\n"
-                    f"_{RETRY_EVERY // 60}분마다 다시 시도해요. Claude 로그인이 풀렸다면 다시 로그인만 해주세요._"))
+                    f"_{RETRY_EVERY // 60}분마다 다시 시도해요._"))
         else:
             _deliver(web, ch, out)
         log(f"action fired id={r.get('id')} ch={ch}")
