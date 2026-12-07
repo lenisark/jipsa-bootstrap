@@ -107,18 +107,46 @@ def update_task(task_id: str, **fields) -> None:
 
 # ── 요약 → 미결 과제 (2026-09 업그레이드) ──────────────────────────
 TODO_OPEN, TODO_CLOSE = '<<<TODO', 'TODO>>>'
+DONE_OPEN, DONE_CLOSE = '<<<DONE', 'DONE>>>'
+
+
+def _cut_block(text: str, op: str, cl: str) -> tuple[str, str | None]:
+    """text 에서 op…cl 블록을 떼어 (나머지 본문, 블록 안 json 문자열|None)."""
+    i = text.find(op)
+    if i < 0:
+        return text.strip(), None
+    j = text.find(cl, i)
+    raw = text[i + len(op):j if j >= 0 else len(text)]
+    body = (text[:i] + (text[j + len(cl):] if j >= 0 else '')).strip()
+    return body, raw.strip().strip('`').removeprefix('json').strip()
+
+
+def split_done_block(text: str) -> tuple[str, list[str]]:
+    """요약 출력의 <<<DONE ["id8", …] DONE>>> (끝난 것으로 보이는 과제 id 앞 8자리)."""
+    body, raw = _cut_block(text, DONE_OPEN, DONE_CLOSE)
+    try:
+        ids = json.loads(raw) if raw else []
+    except Exception:
+        ids = []
+    return body, [x.strip()[:8] for x in ids if isinstance(x, str)] if isinstance(ids, list) else []
+
+
+_DONE_LINE = re.compile(r'•\s*(.+?)\s*\(진행률:\s*100%\)')
+
+
+def done_report_items(text: str) -> list[str]:
+    """'데일리 업무 업데이트' 웹훅 글에서 진행률 100% 항목."""
+    if '데일리 업무 업데이트' not in (text or ''):
+        return []
+    return [m.strip() for m in _DONE_LINE.findall(text)]
 
 
 def split_todo_block(text: str) -> tuple[str, list[dict]]:
     """요약 출력에서 <<<TODO [json] TODO>>> 블록을 떼어 (본문, 과제목록) 반환.
     블록이 없거나 깨졌으면 과제는 빈 목록(본문은 블록만 제거)."""
-    i = text.find(TODO_OPEN)
-    if i < 0:
-        return text.strip(), []
-    j = text.find(TODO_CLOSE, i)
-    raw = text[i + len(TODO_OPEN):j if j >= 0 else len(text)]
-    body = (text[:i] + (text[j + len(TODO_CLOSE):] if j >= 0 else '')).strip()
-    raw = raw.strip().strip('`').removeprefix('json').strip()
+    body, raw = _cut_block(text, TODO_OPEN, TODO_CLOSE)
+    if raw is None:
+        return body, []
     try:
         items = json.loads(raw)
     except Exception:
